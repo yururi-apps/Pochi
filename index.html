@@ -3,6 +3,7 @@
 <head>
 <meta charset="UTF-8">
 <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no">
+<meta name="robots" content="noindex, nofollow">
 <meta name="theme-color" content="#F0A868">
 <!-- ホーム画面アイコン・アプリ表示 -->
 <link rel="apple-touch-icon" href="icon-180.png?v=1">
@@ -274,6 +275,35 @@ function fmtTime(ts){
   return `${String(d.getHours()).padStart(2,'0')}:${String(d.getMinutes()).padStart(2,'0')}`;
 }
 
+/* --- 記録の形チェック（形の崩れた記録で画面が真っ白にならないように） ---
+   1日分の正しい形： { wake: 時刻 or null, work: [{start: 時刻, end: 時刻 or null}], sleep: 時刻 or null } */
+function isTime(v){ return typeof v === "number" && isFinite(v) && v > 0; }
+function isDateKey(k){
+  if(!/^\d{4}-\d{2}-\d{2}$/.test(k)) return false;
+  const [y,m,d] = k.split('-').map(Number);
+  const x = new Date(y, m-1, d);
+  return x.getFullYear()===y && x.getMonth()===m-1 && x.getDate()===d; // 2月30日などは弾く
+}
+function isDayRecord(d){
+  if(!d || typeof d !== "object" || Array.isArray(d)) return false;
+  if(!(d.wake === null || isTime(d.wake))) return false;
+  if(!(d.sleep === null || isTime(d.sleep))) return false;
+  if(!Array.isArray(d.work)) return false;
+  return d.work.every(s => s && typeof s === "object" && isTime(s.start) && (s.end === null || isTime(s.end)));
+}
+// 形が崩れた日だけ、読めるところを拾って落ちない形にそろえる（正しい日はさわらない）
+function normalizeDay(d){
+  const src = (d && typeof d === "object" && !Array.isArray(d)) ? d : {};
+  const work = Array.isArray(src.work)
+    ? src.work.filter(s => s && typeof s === "object" && isTime(s.start) && (s.end === null || isTime(s.end)))
+    : [];
+  return Object.assign({}, src, {
+    wake:  isTime(src.wake)  ? src.wake  : null,
+    work,
+    sleep: isTime(src.sleep) ? src.sleep : null
+  });
+}
+
 /* ---------- おためしモード（URLに ?demo=1 が付いた時だけ） ----------
    ポートフォリオHP等から見に来た人に、中身が見える状態で触ってもらうためのモード。
    このモードでは localStorage を読みも書きもしない。押した内容はページを閉じるまでの
@@ -337,8 +367,13 @@ function loadAll(){
     if(!demoStore) demoStore = demoData();
     return demoStore;
   }
-  try{ return JSON.parse(localStorage.getItem(STORE_KEY)) || {}; }
-  catch(e){ return {}; }
+  let all;
+  try{ all = JSON.parse(localStorage.getItem(STORE_KEY)); }
+  catch(e){ console.warn("ぽち：記録を読み取れませんでした", e); return {}; }
+  if(!all || typeof all !== "object" || Array.isArray(all)) return {};
+  // 万一、形の崩れた日がまざっていても落ちないようにそろえる
+  Object.keys(all).forEach(k => { if(!isDayRecord(all[k])) all[k] = normalizeDay(all[k]); });
+  return all;
 }
 function saveAll(all){
   if(DEMO){ demoStore = all; return; } // おためしモードでは保存しない（ふだんの記録を守る）
@@ -431,7 +466,7 @@ function owlSVG(mood){
 }
 
 /* --- イラスト差し替え：images/owl_{mood}.png があればそれを、なければSVGを表示 ---
-   なつみさんの手描き（透明PNG・正方形）を images/ に3枚入れると自動で切り替わる。
+   作者の手描き（透明PNG・正方形）を images/ に3枚入れると自動で切り替わる。
    ファイル名： owl_day.png（おねむ）/ owl_night.png（元気）/ owl_sleep.png（おやすみ） */
 window.owlImgOK = {}; // mood毎： true=画像あり / false=画像なし→SVG
 function owlMarkup(mood){
@@ -535,7 +570,7 @@ function showHome(){
 
 function renderHistory(){
   const all = loadAll();
-  const keys = Object.keys(all).sort().reverse(); // 新しい日が上
+  const keys = Object.keys(all).filter(isDateKey).sort().reverse(); // 新しい日が上（日付でないものは出さない）
   const todayKey = logicalDate();
   const list = document.getElementById('hist-list');
 
@@ -605,21 +640,29 @@ function backupRestore(){
   const box = document.getElementById('backup-box');
   const txt = box.value.trim();
   if(!txt){ backupMsg("復元する記録を貼りつけてね"); return; }
+  if(txt.length > 2000000){ // 数十年分でも収まる上限。これを超えるのは記録ではない
+    backupMsg("長すぎて読みこめないみたい。いまの記録はそのままだよ"); return;
+  }
 
   let parsed;
   try{ parsed = JSON.parse(txt); }
   catch(e){ backupMsg("うまく読み取れませんでした。コピーした文字が最初から最後まで入っているか確認してね"); return; }
 
   if(typeof parsed !== "object" || parsed === null || Array.isArray(parsed)){
-    backupMsg("記録の形がちがうみたい。もう一度コピーからやり直してね"); return;
+    backupMsg("記録の形がちがうみたい。いまの記録はそのままだよ。もう一度コピーからやり直してね"); return;
   }
-  const days = Object.values(parsed);
-  const looksOk = days.every(d => d && typeof d === "object" && ("wake" in d) && ("work" in d) && ("sleep" in d));
-  if(days.length > 0 && !looksOk){
-    backupMsg("記録の形がちがうみたい。もう一度コピーからやり直してね"); return;
+  const keys = Object.keys(parsed);
+  if(keys.length === 0){ // 空の記録で上書きして、全部消えてしまうのを防ぐ
+    backupMsg("貼りつけた記録が空っぽみたい。いまの記録はそのままにしてあるよ"); return;
+  }
+  // 1日でも形が崩れていたら、まるごと受け取らない（半端に入れない）
+  const looksOk = keys.every(k => isDateKey(k) && isDayRecord(parsed[k]));
+  if(!looksOk){
+    backupMsg("記録の形がちがうみたい。いまの記録はそのままだよ。もう一度コピーからやり直してね"); return;
   }
 
-  if(!confirm("いまの記録を、貼りつけた内容に置きかえます。よろしいですか？")) return;
+  const nowDays = Object.keys(loadAll()).filter(isDateKey).length;
+  if(!confirm(`いまの記録（${nowDays}日分）を、貼りつけた記録（${keys.length}日分）に置きかえます。よろしいですか？`)) return;
 
   saveAll(parsed);
   box.style.display = "none";
